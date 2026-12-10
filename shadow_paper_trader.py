@@ -6,21 +6,28 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import numpy as np
 import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle
 
 DATA_DIR = Path(__file__).resolve().parent
 STATE_FILE = DATA_DIR / "shadow_bot_state.json"
 TRADES_LOG = DATA_DIR / "shadow_trades_log.csv"
 HEARTBEAT_LOG = DATA_DIR / "shadow_heartbeat_log.csv"
+CHART_FILE = DATA_DIR / "latest_h1_chart.png"
 
 KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
 BOOK_URL = "https://data-api.binance.vision/api/v3/ticker/bookTicker"
 
-# Strategy Parameters (Core Regime Breakout)
+# Strategy Parameters & Capital Simulation
 SYMBOL = "BTCUSDT"
+INITIAL_CAPITAL_USD = 100.0
 DONCHIAN_N = 24
 REGIME_MAX = 0.70
 VOL_RATIO_MIN = 1.5
@@ -36,7 +43,7 @@ API_RETRIES = 3
 
 
 def send_telegram(text: str):
-    """Send alert to Telegram channel using env secrets. Never logs token or URL."""
+    """Send text alert to Telegram channel using env secrets. Never logs token or URL."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
@@ -56,13 +63,55 @@ def send_telegram(text: str):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=12) as resp:
             if resp.status != 200:
                 print(f"Telegram warning: HTTP {resp.status}")
     except urllib.error.HTTPError as e:
         print(f"Telegram HTTP error: status={e.code}")
     except Exception:
         print("Telegram send error: network/timeout (details suppressed for token safety)")
+
+
+def send_telegram_photo(image_path: Path, caption: str):
+    """Upload PNG chart with caption to Telegram channel via multipart/form-data. Never logs token."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id or not image_path.exists():
+        return
+
+    boundary = f"----WebKitFormBoundary{uuid.uuid4().hex}"
+    img_bytes = image_path.read_bytes()
+
+    parts = [
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode("utf-8"),
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption[:1024]}\r\n".encode("utf-8"),
+        (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"{image_path.name}\"\r\n"
+            f"Content-Type: image/png\r\n\r\n"
+        ).encode("utf-8"),
+        img_bytes,
+        f"\r\n--{boundary}--\r\n".encode("utf-8"),
+    ]
+    body = b"".join(parts)
+
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": "ShadowTraderBot/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            if resp.status != 200:
+                print(f"Telegram photo warning: HTTP {resp.status}")
+    except urllib.error.HTTPError as e:
+        print(f"Telegram photo HTTP error: status={e.code}")
+    except Exception:
+        print("Telegram photo error: network/timeout (details suppressed for token safety)")
 
 
 def http_get_json(url: str, params: dict | None = None, timeout: int = 12):
@@ -129,10 +178,84 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def generate_h1_chart(df: pd.DataFrame, state: dict, status_label: str, out_path: Path = CHART_FILE) -> Path:
+    """Render last 72h BTCUSDT H1 candlesticks + Donchian(24) + Volume + $100 simulation stats."""
+    sub = df.tail(72).copy().reset_index(drop=True)
+    balance_usd = INITIAL_CAPITAL_USD * state["equity"]
+
+    plt.rcParams.update({
+        "figure.facecolor": "#0f172a",
+        "axes.facecolor": "#111827",
+        "axes.edgecolor": "#334155",
+        "axes.labelcolor": "#e2e8f0",
+        "xtick.color": "#94a3b8",
+        "ytick.color": "#94a3b8",
+        "text.color": "#f8fafc",
+        "grid.color": "#1e293b",
+        "grid.linestyle": "--",
+        "grid.linewidth": 0.6,
+    })
+
+    fig, (ax1, ax2) = plt.subplots(
+        2, 1, figsize=(13, 7.5), dpi=150, sharex=True,
+        gridspec_kw={"height_ratios": [3.2, 1.0], "hspace": 0.08},
+    )
+
+    x = np.arange(len(sub))
+    for idx, row in sub.iterrows():
+        op, hi, lo, cl = row["open"], row["high"], row["low"], row["close"]
+        col = "#34d399" if cl >= op else "#f43f5e"
+        ax1.vlines(idx, lo, hi, color=col, linewidth=1.0, zorder=2)
+        body_lo = min(op, cl)
+        body_h = max(abs(cl - op), (hi - lo) * 0.015)
+        ax1.add_patch(Rectangle((idx - 0.32, body_lo), 0.64, body_h, facecolor=col, edgecolor=col, linewidth=0.5, zorder=3))
+        ax2.bar(idx, row["volume"], width=0.64, color=col, alpha=0.75)
+
+    # Overlay Donchian(24) & Midpoint
+    ax1.plot(x, sub["dh_24"], color="#38bdf8", linewidth=1.1, linestyle="--", alpha=0.85, label="Donchian High (24h)")
+    ax1.plot(x, sub["dl_24"], color="#fb923c", linewidth=1.1, linestyle="--", alpha=0.85, label="Donchian Low (24h)")
+    ax1.plot(x, sub["dmid_24"], color="#facc15", linewidth=1.0, linestyle=":", alpha=0.9, label="Midpoint (Early Inval)")
+
+    pos = state.get("position")
+    if pos is not None:
+        side_str = "LONG" if pos["side"] == 1 else "SHORT"
+        ax1.axhline(pos["entry_fill_px"], color="#a855f7", linewidth=1.1, linestyle="-.", label=f"{side_str} Entry ({pos['entry_fill_px']:,.1f})")
+        ax1.axhline(pos["init_stop"], color="#ef4444", linewidth=1.0, linestyle=":", label=f"2-ATR Stop ({pos['init_stop']:,.1f})")
+
+    ax2.plot(x, sub["vol_ma_24"] * VOL_RATIO_MIN, color="#facc15", linewidth=1.0, linestyle="--", label="Vol Threshold (1.5x MA24)")
+
+    last_bar = sub["timestamp_utc"].iloc[-1].strftime("%Y-%m-%d %H:%M UTC")
+    last_px = sub["close"].iloc[-1]
+    ax1.set_title(
+        f"BTCUSDT H1 Shadow Trader | {last_bar} | Close: ${last_px:,.2f} | Modal: ${balance_usd:,.2f} (Awal $100) | {status_label}",
+        fontsize=11, fontweight="bold", pad=10,
+    )
+    ax1.set_ylabel("Harga (USDT)")
+    ax1.grid(True, alpha=0.5)
+    ax1.legend(loc="upper left", frameon=True, facecolor="#1e293b", edgecolor="#334155", fontsize=8, ncol=2)
+
+    ax2.set_ylabel("Volume")
+    ax2.grid(True, alpha=0.5)
+    ax2.legend(loc="upper left", frameon=True, facecolor="#1e293b", edgecolor="#334155", fontsize=8)
+
+    tick_idx = np.arange(0, len(sub), 12)
+    ax2.set_xticks(tick_idx)
+    ax2.set_xticklabels([sub["timestamp_utc"].iloc[i].strftime("%m-%d %H:%M") for i in tick_idx], rotation=15, fontsize=8)
+
+    fig.savefig(out_path, bbox_inches="tight", dpi=150)
+    plt.close(fig)
+    return out_path
+
+
 def load_state() -> dict:
     if STATE_FILE.exists():
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        st = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        st.setdefault("initial_capital_usd", INITIAL_CAPITAL_USD)
+        st.setdefault("balance_usd", round(INITIAL_CAPITAL_USD * st.get("equity", 1.0), 4))
+        return st
     return {
+        "initial_capital_usd": INITIAL_CAPITAL_USD,
+        "balance_usd": INITIAL_CAPITAL_USD,
         "equity": 1.0,
         "peak_equity": 1.0,
         "drawdown_pct": 0.0,
@@ -144,6 +267,7 @@ def load_state() -> dict:
 
 
 def save_state(state: dict):
+    state["balance_usd"] = round(INITIAL_CAPITAL_USD * state["equity"], 4)
     STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
 
@@ -161,6 +285,7 @@ def run_cycle():
     now_utc = datetime.now(timezone.utc)
     expected_last_bar = pd.Timestamp(now_utc.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1))
     notify_every_hour = os.environ.get("NOTIFY_EVERY_HOUR", "false").strip().lower() in ("1", "true", "yes")
+    force_chart = os.environ.get("FORCE_SEND_CHART", "false").strip().lower() in ("1", "true", "yes")
 
     try:
         df = fetch_closed_klines(limit=800)
@@ -182,7 +307,7 @@ def run_cycle():
 
     latest_bar = df["timestamp_utc"].iloc[-1]
     stale_minutes = (expected_last_bar - latest_bar).total_seconds() / 60.0
-    if abs(stale_minutes) > 5.0:
+    if abs(stale_minutes) > 5.0 and not force_chart:
         status = f"CB_STALE_CANDLE (latest={latest_bar}, expected={expected_last_bar})"
         print(f"[{now_utc.isoformat()}] {status}")
         send_telegram(f"[SHADOW BOT] {status}")
@@ -194,165 +319,189 @@ def run_cycle():
         return
 
     bar_str = latest_bar.strftime("%Y-%m-%d %H:%M:%S")
-    if state["last_processed_bar"] == bar_str:
-        print(f"[{now_utc.strftime('%Y-%m-%d %H:%M:%S')}] Bar {bar_str} already processed. Equity={state['equity']:.4f}, DD={state['drawdown_pct']:.2f}%")
-        return
-
     df = compute_indicators(df)
     last = df.iloc[-1]
     prev = df.iloc[-2]
+
+    if state["last_processed_bar"] == bar_str and not force_chart:
+        bal = INITIAL_CAPITAL_USD * state["equity"]
+        print(f"[{now_utc.strftime('%Y-%m-%d %H:%M:%S')}] Bar {bar_str} already processed. Balance=${bal:.2f}, DD={state['drawdown_pct']:.2f}%")
+        return
+
     status = "OK"
+    trade_caption = None
 
-    # 1. Manage existing open position
-    pos = state.get("position")
-    if pos is not None:
-        pos["bars_held"] += 1
-        side = pos["side"]
-        exit_reason = None
+    # Only run state transitions if this is a new bar
+    if state["last_processed_bar"] != bar_str:
+        # 1. Manage existing open position
+        pos = state.get("position")
+        if pos is not None:
+            pos["bars_held"] += 1
+            side = pos["side"]
+            exit_reason = None
 
-        if side == 1:
-            if last["low"] <= pos["init_stop"]:
-                exit_reason = "STOP_LOSS_2ATR"
-            elif last["close"] < last["dmid_24"]:
-                exit_reason = "EARLY_INVAL_MID"
-            elif pos["bars_held"] >= MAX_HOLD_HOURS:
-                exit_reason = "MAX_HOLD_72H"
-        else:
-            if last["high"] >= pos["init_stop"]:
-                exit_reason = "STOP_LOSS_2ATR"
-            elif last["close"] > last["dmid_24"]:
-                exit_reason = "EARLY_INVAL_MID"
-            elif pos["bars_held"] >= MAX_HOLD_HOURS:
-                exit_reason = "MAX_HOLD_72H"
+            if side == 1:
+                if last["low"] <= pos["init_stop"]:
+                    exit_reason = "STOP_LOSS_2ATR"
+                elif last["close"] < last["dmid_24"]:
+                    exit_reason = "EARLY_INVAL_MID"
+                elif pos["bars_held"] >= MAX_HOLD_HOURS:
+                    exit_reason = "MAX_HOLD_72H"
+            else:
+                if last["high"] >= pos["init_stop"]:
+                    exit_reason = "STOP_LOSS_2ATR"
+                elif last["close"] > last["dmid_24"]:
+                    exit_reason = "EARLY_INVAL_MID"
+                elif pos["bars_held"] >= MAX_HOLD_HOURS:
+                    exit_reason = "MAX_HOLD_72H"
 
-        if exit_reason is not None:
-            sig_px = float(last["close"])
-            fill_px = bid if side == 1 else ask
-            slip_bps = ((sig_px - fill_px) / sig_px * 10000.0) if side == 1 else ((fill_px - sig_px) / sig_px * 10000.0)
-            gross_r = (fill_px - pos["entry_fill_px"]) / pos["entry_fill_px"] if side == 1 else (pos["entry_fill_px"] - fill_px) / pos["entry_fill_px"]
-            net_unw = gross_r - (2.0 * FEE_BPS_PER_SIDE) / 10000.0
-            net_w = pos["weight"] * net_unw
+            if exit_reason is not None:
+                sig_px = float(last["close"])
+                fill_px = bid if side == 1 else ask
+                slip_bps = ((sig_px - fill_px) / sig_px * 10000.0) if side == 1 else ((fill_px - sig_px) / sig_px * 10000.0)
+                gross_r = (fill_px - pos["entry_fill_px"]) / pos["entry_fill_px"] if side == 1 else (pos["entry_fill_px"] - fill_px) / pos["entry_fill_px"]
+                net_unw = gross_r - (2.0 * FEE_BPS_PER_SIDE) / 10000.0
+                net_w = pos["weight"] * net_unw
 
-            state["equity"] = float(state["equity"] * (1.0 + net_w))
-            state["peak_equity"] = max(state["peak_equity"], state["equity"])
-            state["drawdown_pct"] = float((state["equity"] - state["peak_equity"]) / state["peak_equity"] * 100.0)
+                prev_bal = INITIAL_CAPITAL_USD * state["equity"]
+                state["equity"] = float(state["equity"] * (1.0 + net_w))
+                new_bal = INITIAL_CAPITAL_USD * state["equity"]
+                pnl_usd = new_bal - prev_bal
 
-            if state["drawdown_pct"] <= MAX_DRAWDOWN_PCT:
-                state["halted"] = True
-                state["halt_reason"] = f"CB_MAX_DRAWDOWN ({state['drawdown_pct']:.2f}% <= {MAX_DRAWDOWN_PCT}%)"
+                state["peak_equity"] = max(state["peak_equity"], state["equity"])
+                state["drawdown_pct"] = float((state["equity"] - state["peak_equity"]) / state["peak_equity"] * 100.0)
 
-            append_csv(
-                TRADES_LOG,
-                ["timestamp_utc", "action", "side", "reason", "weight", "signal_px", "fill_px", "spread_bps", "slippage_bps", "net_ret_pct", "equity"],
-                [bar_str, "EXIT", side, exit_reason, round(pos["weight"], 4), sig_px, fill_px, round(spread_bps, 3), round(slip_bps, 3), round(net_w * 100.0, 4), round(state["equity"], 6)],
-            )
-            side_lbl = "LONG" if side == 1 else "SHORT"
-            exit_msg = (
-                f"[SHADOW EXIT] {SYMBOL} {side_lbl} ({exit_reason})\n"
-                f"Bar: {bar_str} UTC | Held: {pos['bars_held']}h\n"
-                f"Signal: {sig_px:,.2f} | Fill: {fill_px:,.2f} | Slip: {slip_bps:+.2f} bps\n"
-                f"Net Trade: {net_w*100:+.3f}% | Equity: {state['equity']:.4f} | DD: {state['drawdown_pct']:.2f}%"
-            )
-            print(exit_msg)
-            send_telegram(exit_msg)
+                if state["drawdown_pct"] <= MAX_DRAWDOWN_PCT:
+                    state["halted"] = True
+                    state["halt_reason"] = f"CB_MAX_DRAWDOWN ({state['drawdown_pct']:.2f}% <= {MAX_DRAWDOWN_PCT}%)"
+
+                append_csv(
+                    TRADES_LOG,
+                    ["timestamp_utc", "action", "side", "reason", "weight", "signal_px", "fill_px", "spread_bps", "slippage_bps", "net_ret_pct", "pnl_usd", "balance_usd", "equity"],
+                    [bar_str, "EXIT", side, exit_reason, round(pos["weight"], 4), sig_px, fill_px, round(spread_bps, 3), round(slip_bps, 3), round(net_w * 100.0, 4), round(pnl_usd, 4), round(new_bal, 4), round(state["equity"], 6)],
+                )
+                side_lbl = "LONG" if side == 1 else "SHORT"
+                trade_caption = (
+                    f"[SHADOW EXIT] {SYMBOL} {side_lbl} ({exit_reason})\n"
+                    f"Bar: {bar_str} UTC | Held: {pos['bars_held']}h\n"
+                    f"Signal: ${sig_px:,.2f} | Fill: ${fill_px:,.2f} | Slip: {slip_bps:+.2f} bps\n"
+                    f"PnL: {pnl_usd:+.2f} USD ({net_w*100:+.3f}%)\n"
+                    f"Modal Simulasi: ${new_bal:,.2f} (Awal $100) | DD: {state['drawdown_pct']:.2f}%"
+                )
+                print(trade_caption)
+                state["position"] = None
+                status = f"EXITED_{exit_reason}"
+
+        # 2. Check new Entry if flat and not halted
+        if state["position"] is None:
             if state["halted"]:
-                send_telegram(f"[CIRCUIT BREAKER] Bot HALTED: {state['halt_reason']}")
+                status = state["halt_reason"]
+            elif spread_bps > MAX_SPREAD_BPS:
+                status = f"CB_SPREAD_SPIKE ({spread_bps:.2f} bps > {MAX_SPREAD_BPS} bps)"
+                send_telegram(f"[CIRCUIT BREAKER] {status} at {bar_str} UTC")
+            else:
+                reg = last["atr_regime_pct"]
+                v_rat = last["vol_ratio"]
+                atr_val = last["atr_14"]
+                atr_pct = last["atr_pct"]
 
-            state["position"] = None
-            status = f"EXITED_{exit_reason}"
+                if not any(np.isnan(x) for x in [reg, v_rat, atr_val, prev["dh_24"], prev["dl_24"]]) and reg < REGIME_MAX and v_rat > VOL_RATIO_MIN:
+                    new_side = 0
+                    if last["close"] > prev["dh_24"]:
+                        new_side = 1
+                    elif last["close"] < prev["dl_24"]:
+                        new_side = -1
 
-    # 2. Check new Entry if flat and not halted
-    if state["position"] is None:
-        if state["halted"]:
-            status = state["halt_reason"]
-        elif spread_bps > MAX_SPREAD_BPS:
-            status = f"CB_SPREAD_SPIKE ({spread_bps:.2f} bps > {MAX_SPREAD_BPS} bps)"
-            send_telegram(f"[CIRCUIT BREAKER] {status} at {bar_str} UTC")
-        else:
-            reg = last["atr_regime_pct"]
-            v_rat = last["vol_ratio"]
-            atr_val = last["atr_14"]
-            atr_pct = last["atr_pct"]
+                    if new_side != 0:
+                        stop_dist_pct = 2.0 * atr_pct
+                        w = min(MAX_WEIGHT, RISK_TARGET / stop_dist_pct) if stop_dist_pct > 0 else MAX_WEIGHT
+                        bal_now = INITIAL_CAPITAL_USD * state["equity"]
+                        pos_usd = bal_now * w
+                        sig_px = float(last["close"])
+                        fill_px = ask if new_side == 1 else bid
+                        slip_bps = ((fill_px - sig_px) / sig_px * 10000.0) if new_side == 1 else ((sig_px - fill_px) / sig_px * 10000.0)
+                        init_stop = fill_px - 2.0 * atr_val if new_side == 1 else fill_px + 2.0 * atr_val
 
-            if not any(np.isnan(x) for x in [reg, v_rat, atr_val, prev["dh_24"], prev["dl_24"]]) and reg < REGIME_MAX and v_rat > VOL_RATIO_MIN:
-                new_side = 0
-                if last["close"] > prev["dh_24"]:
-                    new_side = 1
-                elif last["close"] < prev["dl_24"]:
-                    new_side = -1
+                        state["position"] = {
+                            "side": new_side,
+                            "entry_bar": bar_str,
+                            "entry_fill_px": fill_px,
+                            "weight": float(w),
+                            "init_stop": float(init_stop),
+                            "bars_held": 0,
+                        }
+                        append_csv(
+                            TRADES_LOG,
+                            ["timestamp_utc", "action", "side", "reason", "weight", "signal_px", "fill_px", "spread_bps", "slippage_bps", "net_ret_pct", "pnl_usd", "balance_usd", "equity"],
+                            [bar_str, "ENTRY", new_side, "REGIME_BREAKOUT_DC24", round(w, 4), sig_px, fill_px, round(spread_bps, 3), round(slip_bps, 3), 0.0, 0.0, round(bal_now, 4), round(state["equity"], 6)],
+                        )
+                        side_lbl = "LONG" if new_side == 1 else "SHORT"
+                        trade_caption = (
+                            f"[SHADOW ENTRY] {SYMBOL} {side_lbl}\n"
+                            f"Bar: {bar_str} UTC | Reg: {reg:.3f} | VolRat: {v_rat:.2f}x\n"
+                            f"Signal: ${sig_px:,.2f} | Fill: ${fill_px:,.2f} | Slip: {slip_bps:+.2f} bps\n"
+                            f"Ukuran Posisi: ${pos_usd:,.2f} ({w*100:.1f}% dari ${bal_now:,.2f})\n"
+                            f"Init Stop (2 ATR): ${init_stop:,.2f}"
+                        )
+                        print(trade_caption)
+                        status = f"ENTERED_SIDE_{new_side}"
 
-                if new_side != 0:
-                    stop_dist_pct = 2.0 * atr_pct
-                    w = min(MAX_WEIGHT, RISK_TARGET / stop_dist_pct) if stop_dist_pct > 0 else MAX_WEIGHT
-                    sig_px = float(last["close"])
-                    fill_px = ask if new_side == 1 else bid
-                    slip_bps = ((fill_px - sig_px) / sig_px * 10000.0) if new_side == 1 else ((sig_px - fill_px) / sig_px * 10000.0)
-                    init_stop = fill_px - 2.0 * atr_val if new_side == 1 else fill_px + 2.0 * atr_val
+        state["last_processed_bar"] = bar_str
+        save_state(state)
 
-                    state["position"] = {
-                        "side": new_side,
-                        "entry_bar": bar_str,
-                        "entry_fill_px": fill_px,
-                        "weight": float(w),
-                        "init_stop": float(init_stop),
-                        "bars_held": 0,
-                    }
-                    append_csv(
-                        TRADES_LOG,
-                        ["timestamp_utc", "action", "side", "reason", "weight", "signal_px", "fill_px", "spread_bps", "slippage_bps", "net_ret_pct", "equity"],
-                        [bar_str, "ENTRY", new_side, "REGIME_BREAKOUT_DC24", round(w, 4), sig_px, fill_px, round(spread_bps, 3), round(slip_bps, 3), 0.0, round(state["equity"], 6)],
-                    )
-                    side_lbl = "LONG" if new_side == 1 else "SHORT"
-                    entry_msg = (
-                        f"[SHADOW ENTRY] {SYMBOL} {side_lbl} (Size {w*100:.1f}%)\n"
-                        f"Bar: {bar_str} UTC | Reg: {reg:.3f} | VolRat: {v_rat:.2f}\n"
-                        f"Signal: {sig_px:,.2f} | Fill: {fill_px:,.2f} | Slip: {slip_bps:+.2f} bps\n"
-                        f"Init Stop (2 ATR): {init_stop:,.2f}"
-                    )
-                    print(entry_msg)
-                    send_telegram(entry_msg)
-                    status = f"ENTERED_SIDE_{new_side}"
+        append_csv(
+            HEARTBEAT_LOG,
+            ["timestamp_utc", "bar_utc", "close", "regime_pct", "vol_ratio", "spread_bps", "equity", "drawdown_pct", "pos_side", "status"],
+            [
+                now_utc.strftime("%Y-%m-%d %H:%M:%S"),
+                bar_str,
+                last["close"],
+                round(float(last["atr_regime_pct"]), 4) if not np.isnan(last["atr_regime_pct"]) else "",
+                round(float(last["vol_ratio"]), 3) if not np.isnan(last["vol_ratio"]) else "",
+                round(spread_bps, 3),
+                round(state["equity"], 6),
+                round(state["drawdown_pct"], 4),
+                state["position"]["side"] if state["position"] else 0,
+                status,
+            ],
+        )
 
-    state["last_processed_bar"] = bar_str
-    save_state(state)
-
-    append_csv(
-        HEARTBEAT_LOG,
-        ["timestamp_utc", "bar_utc", "close", "regime_pct", "vol_ratio", "spread_bps", "equity", "drawdown_pct", "pos_side", "status"],
-        [
-            now_utc.strftime("%Y-%m-%d %H:%M:%S"),
-            bar_str,
-            last["close"],
-            round(float(last["atr_regime_pct"]), 4) if not np.isnan(last["atr_regime_pct"]) else "",
-            round(float(last["vol_ratio"]), 3) if not np.isnan(last["vol_ratio"]) else "",
-            round(spread_bps, 3),
-            round(state["equity"], 6),
-            round(state["drawdown_pct"], 4),
-            state["position"]["side"] if state["position"] else 0,
-            status,
-        ],
-    )
-    hb_line = (
-        f"[{bar_str}] Heartbeat | Close={last['close']:.2f} | Reg={last['atr_regime_pct']:.3f} | "
-        f"VolRat={last['vol_ratio']:.2f} | Spread={spread_bps:.3f}bps | Eq={state['equity']:.4f} | "
+    bal_now = INITIAL_CAPITAL_USD * state["equity"]
+    print(
+        f"[{bar_str}] Heartbeat | Close=${last['close']:,.2f} | Reg={last['atr_regime_pct']:.3f} | "
+        f"VolRat={last['vol_ratio']:.2f} | Spread={spread_bps:.3f}bps | Bal=${bal_now:,.2f} | "
         f"DD={state['drawdown_pct']:.2f}% | Pos={state['position']['side'] if state['position'] else 0} | Status={status}"
     )
-    print(hb_line)
 
-    # Send daily summary at 00:00 UTC (or every hour if NOTIFY_EVERY_HOUR=true)
-    if notify_every_hour or latest_bar.hour == 0:
-        send_telegram(
-            f"[SHADOW HEARTBEAT] {SYMBOL}\n"
-            f"Bar: {bar_str} UTC | Close: {last['close']:,.2f}\n"
-            f"Regime: {last['atr_regime_pct']:.3f} | VolRatio: {last['vol_ratio']:.2f} | Spread: {spread_bps:.3f} bps\n"
-            f"Equity: {state['equity']:.4f} | DD: {state['drawdown_pct']:.2f}% | Pos: {state['position']['side'] if state['position'] else 0} | {status}"
+    # Upload H1 candlestick chart + caption on trade signal, daily 00:00 UTC, or manual force_chart
+    if trade_caption is not None:
+        chart_path = generate_h1_chart(df, state, status)
+        send_telegram_photo(chart_path, trade_caption)
+        if state["halted"]:
+            send_telegram(f"[CIRCUIT BREAKER] Bot HALTED: {state['halt_reason']}")
+    elif force_chart or notify_every_hour or latest_bar.hour == 0:
+        chart_path = generate_h1_chart(df, state, status)
+        hb_caption = (
+            f"[SHADOW H1 SNAPSHOT] {SYMBOL}\n"
+            f"Bar: {bar_str} UTC | Close: ${last['close']:,.2f}\n"
+            f"Regime: {last['atr_regime_pct']:.3f} (<0.70) | VolRatio: {last['vol_ratio']:.2f}x (>1.50x)\n"
+            f"Modal Simulasi: ${bal_now:,.2f} (Awal $100.00) | DD: {state['drawdown_pct']:.2f}% | Pos: {state['position']['side'] if state['position'] else 0} | {status}"
         )
+        send_telegram_photo(chart_path, hb_caption)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Shadow Paper Trader + Circuit Breaker (BTCUSDT 1H Regime Breakout)")
     parser.add_argument("--once", action="store_true", help="Run a single evaluation cycle and exit.")
+    parser.add_argument("--chart-only", action="store_true", help="Generate H1 chart locally without sending Telegram.")
     args = parser.parse_args()
+
+    if args.chart_only:
+        df = compute_indicators(fetch_closed_klines(limit=800))
+        state = load_state()
+        out = generate_h1_chart(df, state, "LOCAL_PREVIEW")
+        print(f"Generated chart: {out} ({out.stat().st_size} bytes)")
+        return
 
     if args.once:
         run_cycle()

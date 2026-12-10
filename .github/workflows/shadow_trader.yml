@@ -3,7 +3,13 @@ name: Shadow Paper Trader (BTCUSDT 1H)
 on:
   schedule:
     - cron: "2 * * * *" # Runs every hour at :02 UTC right after 1h candle close
-  workflow_dispatch:    # Allows manual trigger from GitHub Actions tab
+  workflow_dispatch:
+    inputs:
+      send_chart:
+        description: "Send H1 candlestick chart & $100 simulation to Telegram now"
+        required: false
+        default: "true"
+        type: string
 
 permissions:
   contents: write
@@ -29,6 +35,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           NOTIFY_EVERY_HOUR: "false"
+          FORCE_SEND_CHART: ${{ github.event.inputs.send_chart || 'false' }}
         run: python shadow_paper_trader.py --once
 
       - name: Commit updated state and logs

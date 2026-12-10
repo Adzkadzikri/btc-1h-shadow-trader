@@ -16,5 +16,6 @@ btc_usdt_1h_5y.csv
 btc_usdt_1h_5y_clean.csv
 btc_usdt_1h_5y_log_return.csv
 btc_usdt_funding_rate_5y.csv
+latest_h1_chart.png
 *.txt
 !requirements.txt
