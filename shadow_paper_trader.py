@@ -1,5 +1,6 @@
 import argparse
 import csv
+import html
 import json
 import os
 import time
@@ -42,7 +43,7 @@ MAX_SPREAD_BPS = 5.0          # Halt new entries if live spread > 5 bps
 API_RETRIES = 3
 
 
-def send_telegram(text: str):
+def send_telegram(text: str, parse_mode: str = "HTML"):
     """Send text alert to Telegram channel using env secrets. Never logs token or URL."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
@@ -53,6 +54,7 @@ def send_telegram(text: str):
     payload = json.dumps({
         "chat_id": chat_id,
         "text": text,
+        "parse_mode": parse_mode,
         "disable_web_page_preview": True,
     }).encode("utf-8")
 
@@ -72,8 +74,8 @@ def send_telegram(text: str):
         print("Telegram send error: network/timeout (details suppressed for token safety)")
 
 
-def send_telegram_photo(image_path: Path, caption: str):
-    """Upload PNG chart with caption to Telegram channel via multipart/form-data. Never logs token."""
+def send_telegram_photo(image_path: Path, caption: str, parse_mode: str = "HTML"):
+    """Upload PNG chart with HTML caption to Telegram channel via multipart/form-data. Never logs token."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id or not image_path.exists():
@@ -84,6 +86,7 @@ def send_telegram_photo(image_path: Path, caption: str):
 
     parts = [
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode("utf-8"),
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"parse_mode\"\r\n\r\n{parse_mode}\r\n".encode("utf-8"),
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption[:1024]}\r\n".encode("utf-8"),
         (
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"{image_path.name}\"\r\n"
@@ -179,7 +182,7 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def generate_h1_chart(df: pd.DataFrame, state: dict, status_label: str, out_path: Path = CHART_FILE) -> Path:
-    """Render last 72h BTCUSDT H1 candlesticks + Donchian(24) + Volume + $100 simulation stats."""
+    """Render mobile-friendly 72h BTCUSDT H1 candlesticks + Donchian(24) + Volume."""
     sub = df.tail(72).copy().reset_index(drop=True)
     balance_usd = INITIAL_CAPITAL_USD * state["equity"]
 
@@ -188,8 +191,8 @@ def generate_h1_chart(df: pd.DataFrame, state: dict, status_label: str, out_path
         "axes.facecolor": "#111827",
         "axes.edgecolor": "#334155",
         "axes.labelcolor": "#e2e8f0",
-        "xtick.color": "#94a3b8",
-        "ytick.color": "#94a3b8",
+        "xtick.color": "#cbd5e1",
+        "ytick.color": "#cbd5e1",
         "text.color": "#f8fafc",
         "grid.color": "#1e293b",
         "grid.linestyle": "--",
@@ -197,52 +200,77 @@ def generate_h1_chart(df: pd.DataFrame, state: dict, status_label: str, out_path
     })
 
     fig, (ax1, ax2) = plt.subplots(
-        2, 1, figsize=(13, 7.5), dpi=150, sharex=True,
-        gridspec_kw={"height_ratios": [3.2, 1.0], "hspace": 0.08},
+        2, 1, figsize=(12, 7.2), dpi=160, sharex=True,
+        gridspec_kw={"height_ratios": [3.1, 1.0], "hspace": 0.08},
     )
 
     x = np.arange(len(sub))
     for idx, row in sub.iterrows():
         op, hi, lo, cl = row["open"], row["high"], row["low"], row["close"]
-        col = "#34d399" if cl >= op else "#f43f5e"
-        ax1.vlines(idx, lo, hi, color=col, linewidth=1.0, zorder=2)
+        col = "#22c55e" if cl >= op else "#ef4444"
+        ax1.vlines(idx, lo, hi, color=col, linewidth=1.2, zorder=2)
         body_lo = min(op, cl)
-        body_h = max(abs(cl - op), (hi - lo) * 0.015)
-        ax1.add_patch(Rectangle((idx - 0.32, body_lo), 0.64, body_h, facecolor=col, edgecolor=col, linewidth=0.5, zorder=3))
-        ax2.bar(idx, row["volume"], width=0.64, color=col, alpha=0.75)
+        body_h = max(abs(cl - op), (hi - lo) * 0.02)
+        ax1.add_patch(Rectangle((idx - 0.34, body_lo), 0.68, body_h, facecolor=col, edgecolor=col, linewidth=0.5, zorder=3))
+        ax2.bar(idx, row["volume"], width=0.68, color=col, alpha=0.8)
 
-    # Overlay Donchian(24) & Midpoint
-    ax1.plot(x, sub["dh_24"], color="#38bdf8", linewidth=1.1, linestyle="--", alpha=0.85, label="Donchian High (24h)")
-    ax1.plot(x, sub["dl_24"], color="#fb923c", linewidth=1.1, linestyle="--", alpha=0.85, label="Donchian Low (24h)")
-    ax1.plot(x, sub["dmid_24"], color="#facc15", linewidth=1.0, linestyle=":", alpha=0.9, label="Midpoint (Early Inval)")
+    ax1.plot(x, sub["dh_24"], color="#38bdf8", linewidth=1.3, linestyle="--", alpha=0.9, label="Donchian High (24h)")
+    ax1.plot(x, sub["dl_24"], color="#fb923c", linewidth=1.3, linestyle="--", alpha=0.9, label="Donchian Low (24h)")
+    ax1.plot(x, sub["dmid_24"], color="#facc15", linewidth=1.2, linestyle=":", alpha=0.95, label="Midpoint (Early Inval)")
 
     pos = state.get("position")
     if pos is not None:
         side_str = "LONG" if pos["side"] == 1 else "SHORT"
-        ax1.axhline(pos["entry_fill_px"], color="#a855f7", linewidth=1.1, linestyle="-.", label=f"{side_str} Entry ({pos['entry_fill_px']:,.1f})")
-        ax1.axhline(pos["init_stop"], color="#ef4444", linewidth=1.0, linestyle=":", label=f"2-ATR Stop ({pos['init_stop']:,.1f})")
+        ax1.axhline(pos["entry_fill_px"], color="#c084fc", linewidth=1.3, linestyle="-.", label=f"{side_str} Entry (${pos['entry_fill_px']:,.1f})")
+        ax1.axhline(pos["init_stop"], color="#f87171", linewidth=1.2, linestyle=":", label=f"2-ATR Stop (${pos['init_stop']:,.1f})")
 
-    ax2.plot(x, sub["vol_ma_24"] * VOL_RATIO_MIN, color="#facc15", linewidth=1.0, linestyle="--", label="Vol Threshold (1.5x MA24)")
+    ax2.plot(x, sub["vol_ma_24"] * VOL_RATIO_MIN, color="#facc15", linewidth=1.2, linestyle="--", label="Ambang Volume (1.5x)")
 
-    last_bar = sub["timestamp_utc"].iloc[-1].strftime("%Y-%m-%d %H:%M UTC")
+    last_bar_dt = sub["timestamp_utc"].iloc[-1]
+    wib_str = (last_bar_dt + timedelta(hours=7)).strftime("%d %b %H:%M WIB")
     last_px = sub["close"].iloc[-1]
-    ax1.set_title(
-        f"BTCUSDT H1 Shadow Trader | {last_bar} | Close: ${last_px:,.2f} | Modal: ${balance_usd:,.2f} (Awal $100) | {status_label}",
-        fontsize=11, fontweight="bold", pad=10,
-    )
-    ax1.set_ylabel("Harga (USDT)")
-    ax1.grid(True, alpha=0.5)
-    ax1.legend(loc="upper left", frameon=True, facecolor="#1e293b", edgecolor="#334155", fontsize=8, ncol=2)
 
-    ax2.set_ylabel("Volume")
-    ax2.grid(True, alpha=0.5)
-    ax2.legend(loc="upper left", frameon=True, facecolor="#1e293b", edgecolor="#334155", fontsize=8)
+    # Current price callout on right edge
+    ax1.axhline(last_px, color="#94a3b8", linewidth=0.8, linestyle=":")
+    ax1.annotate(
+        f"${last_px:,.0f}",
+        xy=(len(sub) - 1, last_px),
+        xytext=(6, 0),
+        textcoords="offset points",
+        va="center",
+        ha="left",
+        fontsize=9.5,
+        fontweight="bold",
+        color="#0f172a",
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="#38bdf8", edgecolor="none"),
+    )
+
+    fig.suptitle(
+        f"BTCUSDT • 1H Regime Breakout  (${last_px:,.2f})",
+        fontsize=14, fontweight="bold", y=0.97,
+    )
+    ax1.set_title(
+        f"{wib_str}   |   Saldo Simulasi: ${balance_usd:,.2f} (Awal $100)   |   Status: {status_label}",
+        fontsize=10.5, color="#cbd5e1", pad=10,
+    )
+    ax1.set_ylabel("Harga (USDT)", fontsize=10.5)
+    ax1.tick_params(axis="y", labelsize=9.5)
+    ax1.grid(True, alpha=0.45)
+    ax1.legend(loc="upper left", frameon=True, facecolor="#1e293b", edgecolor="#334155", fontsize=9, ncol=2)
+
+    ax2.set_ylabel("Volume", fontsize=10)
+    ax2.tick_params(axis="y", labelsize=9)
+    ax2.grid(True, alpha=0.45)
+    ax2.legend(loc="upper left", frameon=True, facecolor="#1e293b", edgecolor="#334155", fontsize=9)
 
     tick_idx = np.arange(0, len(sub), 12)
     ax2.set_xticks(tick_idx)
-    ax2.set_xticklabels([sub["timestamp_utc"].iloc[i].strftime("%m-%d %H:%M") for i in tick_idx], rotation=15, fontsize=8)
+    ax2.set_xticklabels(
+        [(sub["timestamp_utc"].iloc[i] + timedelta(hours=7)).strftime("%d/%m %H:%M") for i in tick_idx],
+        rotation=12, fontsize=9,
+    )
 
-    fig.savefig(out_path, bbox_inches="tight", dpi=150)
+    fig.savefig(out_path, bbox_inches="tight", dpi=160)
     plt.close(fig)
     return out_path
 
@@ -291,7 +319,7 @@ def run_cycle():
         df = fetch_closed_klines(limit=800)
         bid, ask, mid, spread_bps = fetch_book_ticker()
     except Exception as e:
-        msg = f"[SHADOW BOT] CB_API_ERROR ({now_utc.strftime('%Y-%m-%d %H:%M')} UTC): {e}"
+        msg = f"⚠️ <b>CIRCUIT BREAKER • API ERROR</b>\n🕒 <code>{now_utc.strftime('%Y-%m-%d %H:%M')} UTC</code>\n<code>{html.escape(str(e))}</code>"
         print(msg)
         send_telegram(msg)
         append_csv(
@@ -310,7 +338,7 @@ def run_cycle():
     if abs(stale_minutes) > 5.0 and not force_chart:
         status = f"CB_STALE_CANDLE (latest={latest_bar}, expected={expected_last_bar})"
         print(f"[{now_utc.isoformat()}] {status}")
-        send_telegram(f"[SHADOW BOT] {status}")
+        send_telegram(f"⚠️ <b>CIRCUIT BREAKER • STALE CANDLE</b>\n<code>{html.escape(status)}</code>")
         append_csv(
             HEARTBEAT_LOG,
             ["timestamp_utc", "bar_utc", "close", "regime_pct", "vol_ratio", "spread_bps", "equity", "drawdown_pct", "pos_side", "status"],
@@ -319,6 +347,7 @@ def run_cycle():
         return
 
     bar_str = latest_bar.strftime("%Y-%m-%d %H:%M:%S")
+    bar_wib = (latest_bar + timedelta(hours=7)).strftime("%d %b %Y, %H:%M WIB")
     df = compute_indicators(df)
     last = df.iloc[-1]
     prev = df.iloc[-2]
@@ -331,9 +360,7 @@ def run_cycle():
     status = "OK"
     trade_caption = None
 
-    # Only run state transitions if this is a new bar
     if state["last_processed_bar"] != bar_str:
-        # 1. Manage existing open position
         pos = state.get("position")
         if pos is not None:
             pos["bars_held"] += 1
@@ -381,24 +408,27 @@ def run_cycle():
                     [bar_str, "EXIT", side, exit_reason, round(pos["weight"], 4), sig_px, fill_px, round(spread_bps, 3), round(slip_bps, 3), round(net_w * 100.0, 4), round(pnl_usd, 4), round(new_bal, 4), round(state["equity"], 6)],
                 )
                 side_lbl = "LONG" if side == 1 else "SHORT"
+                pnl_icon = "💰" if pnl_usd >= 0 else "🔻"
                 trade_caption = (
-                    f"[SHADOW EXIT] {SYMBOL} {side_lbl} ({exit_reason})\n"
-                    f"Bar: {bar_str} UTC | Held: {pos['bars_held']}h\n"
-                    f"Signal: ${sig_px:,.2f} | Fill: ${fill_px:,.2f} | Slip: {slip_bps:+.2f} bps\n"
-                    f"PnL: {pnl_usd:+.2f} USD ({net_w*100:+.3f}%)\n"
-                    f"Modal Simulasi: ${new_bal:,.2f} (Awal $100) | DD: {state['drawdown_pct']:.2f}%"
+                    f"🏁 <b>SINYAL EXIT • {SYMBOL} H1</b>\n"
+                    f"📌 <b>Tutup:</b> <b>{side_lbl}</b> (<code>{exit_reason}</code>)\n"
+                    f"🕒 <code>{bar_wib}</code> • <i>Hold {pos['bars_held']} jam</i>\n\n"
+                    f"🎯 <b>Signal:</b> <code>${sig_px:,.2f}</code>\n"
+                    f"⚡ <b>Fill Aktual:</b> <code>${fill_px:,.2f}</code> <i>(Slip {slip_bps:+.2f} bps)</i>\n\n"
+                    f"{pnl_icon} <b>PnL:</b> <code>{pnl_usd:+.2f} USD</code> (<code>{net_w*100:+.2f}%</code>)\n"
+                    f"💼 <b>Saldo Sekarang:</b> <code>${new_bal:,.2f}</code> <i>(Awal $100)</i>\n"
+                    f"📉 <b>Drawdown:</b> <code>{state['drawdown_pct']:.2f}%</code>"
                 )
-                print(trade_caption)
+                print(f"[{bar_str}] EXIT {side_lbl} ({exit_reason}) | PnL={pnl_usd:+.2f} USD | Bal=${new_bal:.2f}")
                 state["position"] = None
                 status = f"EXITED_{exit_reason}"
 
-        # 2. Check new Entry if flat and not halted
         if state["position"] is None:
             if state["halted"]:
                 status = state["halt_reason"]
             elif spread_bps > MAX_SPREAD_BPS:
                 status = f"CB_SPREAD_SPIKE ({spread_bps:.2f} bps > {MAX_SPREAD_BPS} bps)"
-                send_telegram(f"[CIRCUIT BREAKER] {status} at {bar_str} UTC")
+                send_telegram(f"⚠️ <b>CIRCUIT BREAKER • SPREAD SPIKE</b>\n🕒 <code>{bar_wib}</code>\n<code>{html.escape(status)}</code>")
             else:
                 reg = last["atr_regime_pct"]
                 v_rat = last["vol_ratio"]
@@ -436,14 +466,18 @@ def run_cycle():
                             [bar_str, "ENTRY", new_side, "REGIME_BREAKOUT_DC24", round(w, 4), sig_px, fill_px, round(spread_bps, 3), round(slip_bps, 3), 0.0, 0.0, round(bal_now, 4), round(state["equity"], 6)],
                         )
                         side_lbl = "LONG" if new_side == 1 else "SHORT"
+                        side_icon = "🟢" if new_side == 1 else "🔴"
                         trade_caption = (
-                            f"[SHADOW ENTRY] {SYMBOL} {side_lbl}\n"
-                            f"Bar: {bar_str} UTC | Reg: {reg:.3f} | VolRat: {v_rat:.2f}x\n"
-                            f"Signal: ${sig_px:,.2f} | Fill: ${fill_px:,.2f} | Slip: {slip_bps:+.2f} bps\n"
-                            f"Ukuran Posisi: ${pos_usd:,.2f} ({w*100:.1f}% dari ${bal_now:,.2f})\n"
-                            f"Init Stop (2 ATR): ${init_stop:,.2f}"
+                            f"🚀 <b>SINYAL ENTRY • {SYMBOL} H1</b>\n"
+                            f"{side_icon} <b>Arah:</b> <b>{side_lbl}</b>  |  <b>Alokasi:</b> <code>{w*100:.1f}%</code> (<code>${pos_usd:,.2f}</code>)\n"
+                            f"🕒 <code>{bar_wib}</code>\n\n"
+                            f"🎯 <b>Signal:</b> <code>${sig_px:,.2f}</code>\n"
+                            f"⚡ <b>Fill Aktual:</b> <code>${fill_px:,.2f}</code> <i>(Slip {slip_bps:+.2f} bps)</i>\n"
+                            f"🛑 <b>Stop Loss (2 ATR):</b> <code>${init_stop:,.2f}</code>\n\n"
+                            f"📊 <b>Regime:</b> <code>{reg:.3f}</code>  |  <b>Volume:</b> <code>{v_rat:.2f}x</code>\n"
+                            f"💼 <b>Modal Aktif:</b> <code>${bal_now:,.2f}</code>"
                         )
-                        print(trade_caption)
+                        print(f"[{bar_str}] ENTRY {side_lbl} size=${pos_usd:.2f} | Fill=${fill_px:.2f}")
                         status = f"ENTERED_SIDE_{new_side}"
 
         state["last_processed_bar"] = bar_str
@@ -473,19 +507,27 @@ def run_cycle():
         f"DD={state['drawdown_pct']:.2f}% | Pos={state['position']['side'] if state['position'] else 0} | Status={status}"
     )
 
-    # Upload H1 candlestick chart + caption on trade signal, daily 00:00 UTC, or manual force_chart
     if trade_caption is not None:
         chart_path = generate_h1_chart(df, state, status)
         send_telegram_photo(chart_path, trade_caption)
         if state["halted"]:
-            send_telegram(f"[CIRCUIT BREAKER] Bot HALTED: {state['halt_reason']}")
+            send_telegram(f"🚨 <b>CIRCUIT BREAKER • BOT HALTED</b>\n<code>{html.escape(state['halt_reason'])}</code>")
     elif force_chart or notify_every_hour or latest_bar.hour == 0:
         chart_path = generate_h1_chart(df, state, status)
+        pos_obj = state.get("position")
+        pos_text = "FLAT (Menunggu Sinyal)" if not pos_obj else ("LONG" if pos_obj["side"] == 1 else "SHORT")
+        reg_ok = "✅" if last["atr_regime_pct"] < REGIME_MAX else "⏳"
+        vol_ok = "✅" if last["vol_ratio"] > VOL_RATIO_MIN else "⏳"
+
         hb_caption = (
-            f"[SHADOW H1 SNAPSHOT] {SYMBOL}\n"
-            f"Bar: {bar_str} UTC | Close: ${last['close']:,.2f}\n"
-            f"Regime: {last['atr_regime_pct']:.3f} (<0.70) | VolRatio: {last['vol_ratio']:.2f}x (>1.50x)\n"
-            f"Modal Simulasi: ${bal_now:,.2f} (Awal $100.00) | DD: {state['drawdown_pct']:.2f}% | Pos: {state['position']['side'] if state['position'] else 0} | {status}"
+            f"📊 <b>{SYMBOL} • H1 SNAPSHOT</b>\n"
+            f"🕒 <code>{bar_wib}</code>\n\n"
+            f"💵 <b>Harga Close:</b> <code>${last['close']:,.2f}</code>\n"
+            f"{reg_ok} <b>Regime ATR:</b> <code>{last['atr_regime_pct']:.3f}</code> <i>(syarat &lt; 0.70)</i>\n"
+            f"{vol_ok} <b>Volume Spike:</b> <code>{last['vol_ratio']:.2f}x</code> <i>(syarat &gt; 1.50x)</i>\n\n"
+            f"💼 <b>Saldo Simulasi:</b> <code>${bal_now:,.2f}</code> <i>(Modal Awal $100)</i>\n"
+            f"📉 <b>Drawdown:</b> <code>{state['drawdown_pct']:.2f}%</code>\n"
+            f"📌 <b>Posisi:</b> <code>{pos_text}</code>"
         )
         send_telegram_photo(chart_path, hb_caption)
 
