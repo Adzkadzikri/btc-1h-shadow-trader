@@ -1,0 +1,44 @@
+name: Shadow Paper Trader (BTCUSDT 1H)
+
+on:
+  schedule:
+    - cron: "2 * * * *" # Runs every hour at :02 UTC right after 1h candle close
+  workflow_dispatch:    # Allows manual trigger from GitHub Actions tab
+
+permissions:
+  contents: write
+
+jobs:
+  run-shadow-trader:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Shadow Paper Trader (--once)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          NOTIFY_EVERY_HOUR: "false"
+        run: python shadow_paper_trader.py --once
+
+      - name: Commit updated state and logs
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add shadow_bot_state.json shadow_trades_log.csv shadow_heartbeat_log.csv || true
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update shadow paper trade state [skip ci]"
+            git push
+          else
+            echo "No state changes to commit."
+          fi

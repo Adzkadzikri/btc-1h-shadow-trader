@@ -1,0 +1,20 @@
+# Secrets & Environment
+.env
+.env.*
+*.key
+*.pem
+secrets.json
+
+# Python cache & virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Large raw/research datasets & temp outputs (keep repo lightweight & clean)
+btc_usdt_1h_5y.csv
+btc_usdt_1h_5y_clean.csv
+btc_usdt_1h_5y_log_return.csv
+btc_usdt_funding_rate_5y.csv
+*.txt
+!requirements.txt
