@@ -544,17 +544,22 @@ def run_cycle():
         )
         send_telegram_photo(chart_path, hb_caption)
     elif notify_every_hour:
+        chart_path = generate_h1_chart(df, state, status)
         pos_obj = state.get("position")
-        pos_text = "FLAT" if not pos_obj else ("LONG" if pos_obj["side"] == 1 else "SHORT")
+        pos_text = "FLAT (Menunggu Sinyal)" if not pos_obj else ("LONG" if pos_obj["side"] == 1 else "SHORT")
         reg_ok = "✅" if latest_row["atr_regime_pct"] < REGIME_MAX else "⏳"
         vol_ok = "✅" if latest_row["vol_ratio"] > VOL_RATIO_MIN else "⏳"
-        send_telegram(
-            f"🟢 <b>BOT LIVE PULSE • {SYMBOL}</b>\n"
-            f"🕒 <code>{now_wib_str}</code>\n"
-            f"💵 <b>Live:</b> <code>${mid:,.2f}</code> | <b>Spread:</b> <code>{spread_bps:.2f} bps</code>\n"
-            f"{reg_ok} <b>Regime:</b> <code>{latest_row['atr_regime_pct']:.3f}</code> | {vol_ok} <b>Vol:</b> <code>{latest_row['vol_ratio']:.2f}x</code>\n"
-            f"💼 <b>Saldo:</b> <code>${bal_now:,.2f}</code> | <b>Posisi:</b> <code>{pos_text}</code>"
+        pulse_caption = (
+            f"🟢 <b>BOT LIVE PULSE • {SYMBOL} H1</b>\n"
+            f"🕒 <code>{now_wib_str}</code>\n\n"
+            f"💵 <b>Harga Live:</b> <code>${mid:,.2f}</code> <i>(Spread {spread_bps:.2f} bps)</i>\n"
+            f"{reg_ok} <b>Regime ATR:</b> <code>{latest_row['atr_regime_pct']:.3f}</code> <i>(syarat &lt; 0.70)</i>\n"
+            f"{vol_ok} <b>Volume Spike:</b> <code>{latest_row['vol_ratio']:.2f}x</code> <i>(syarat &gt; 1.50x)</i>\n\n"
+            f"💼 <b>Saldo Simulasi:</b> <code>${bal_now:,.2f}</code> <i>(Modal Awal $100)</i>\n"
+            f"📉 <b>Drawdown:</b> <code>{state['drawdown_pct']:.2f}%</code>\n"
+            f"📌 <b>Posisi:</b> <code>{pos_text}</code>"
         )
+        send_telegram_photo(chart_path, pulse_caption)
 
 
 def main():
