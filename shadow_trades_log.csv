@@ -1,0 +1,2 @@
+timestamp_utc,action,side,reason,weight,signal_px,fill_px,spread_bps,slippage_bps,net_ret_pct,pnl_usd,balance_usd,equity
+2026-12-11 14:00:00,ENTRY,-1,REGIME_BREAKOUT_DC24,0.5491,45721.52,45698.65,0.002,5.002,0.0,0.0,100.0,1.0
