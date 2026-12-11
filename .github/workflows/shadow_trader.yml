@@ -2,7 +2,7 @@ name: Shadow Paper Trader (BTCUSDT 1H)
 
 on:
   schedule:
-    - cron: "*/5 * * * *" # Fastest native GitHub schedule (5m) for testing
+    - cron: "2 * * * *" # Hourly at :02 UTC (backup to cron-job.org)
   workflow_dispatch:
     inputs:
       send_chart:
