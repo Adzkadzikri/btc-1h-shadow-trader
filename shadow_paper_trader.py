@@ -245,7 +245,7 @@ def generate_h1_chart(df: pd.DataFrame, state: dict, status_label: str, out_path
     )
 
     fig.suptitle(
-        f"BTCUSDT • 1H Regime Breakout  (${last_px:,.2f})",
+        f"BTCUSDT • 1H Regime Breakout v3 (Long-Short 1x)  (${last_px:,.2f})",
         fontsize=14, fontweight="bold", y=0.97,
     )
     ax1.set_title(
@@ -540,7 +540,7 @@ def run_cycle():
             f"{vol_ok} <b>Volume Spike:</b> <code>{latest_row['vol_ratio']:.2f}x</code> <i>(syarat &gt; 1.50x)</i>\n\n"
             f"💼 <b>Saldo Simulasi:</b> <code>${bal_now:,.2f}</code> <i>(Modal Awal $100)</i>\n"
             f"📉 <b>Drawdown:</b> <code>{state['drawdown_pct']:.2f}%</code>\n"
-            f"📌 <b>Posisi:</b> <code>{pos_text}</code>"
+            f"📌 <b>Mode:</b> <code>Long-Short 1x (Taker 5bps)</code>\n?? <b>Posisi:</b> <code>{pos_text}</code>"
         )
         send_telegram_photo(chart_path, hb_caption)
     elif notify_every_hour:
@@ -557,7 +557,7 @@ def run_cycle():
             f"{vol_ok} <b>Volume Spike:</b> <code>{latest_row['vol_ratio']:.2f}x</code> <i>(syarat &gt; 1.50x)</i>\n\n"
             f"💼 <b>Saldo Simulasi:</b> <code>${bal_now:,.2f}</code> <i>(Modal Awal $100)</i>\n"
             f"📉 <b>Drawdown:</b> <code>{state['drawdown_pct']:.2f}%</code>\n"
-            f"📌 <b>Posisi:</b> <code>{pos_text}</code>"
+            f"📌 <b>Mode:</b> <code>Long-Short 1x (Taker 5bps)</code>\n?? <b>Posisi:</b> <code>{pos_text}</code>"
         )
         send_telegram_photo(chart_path, pulse_caption)
 
