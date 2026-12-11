@@ -230,7 +230,6 @@ def generate_h1_chart(df: pd.DataFrame, state: dict, status_label: str, out_path
     wib_str = (last_bar_dt + timedelta(hours=7)).strftime("%d %b %H:%M WIB")
     last_px = sub["close"].iloc[-1]
 
-    # Current price callout on right edge
     ax1.axhline(last_px, color="#94a3b8", linewidth=0.8, linestyle=":")
     ax1.annotate(
         f"${last_px:,.0f}",
@@ -311,7 +310,7 @@ def append_csv(path: Path, headers: list[str], row: list):
 def run_cycle():
     state = load_state()
     now_utc = datetime.now(timezone.utc)
-    expected_last_bar = pd.Timestamp(now_utc.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1))
+    now_wib_str = (now_utc + timedelta(hours=7)).strftime("%d %b %H:%M:%S WIB")
     notify_every_hour = os.environ.get("NOTIFY_EVERY_HOUR", "false").strip().lower() in ("1", "true", "yes")
     force_chart = os.environ.get("FORCE_SEND_CHART", "false").strip().lower() in ("1", "true", "yes")
 
@@ -319,7 +318,7 @@ def run_cycle():
         df = fetch_closed_klines(limit=800)
         bid, ask, mid, spread_bps = fetch_book_ticker()
     except Exception as e:
-        msg = f"⚠️ <b>CIRCUIT BREAKER • API ERROR</b>\n🕒 <code>{now_utc.strftime('%Y-%m-%d %H:%M')} UTC</code>\n<code>{html.escape(str(e))}</code>"
+        msg = f"⚠️ <b>CIRCUIT BREAKER • API ERROR</b>\n🕒 <code>{now_wib_str}</code>\n<code>{html.escape(str(e))}</code>"
         print(msg)
         send_telegram(msg)
         append_csv(
@@ -333,34 +332,31 @@ def run_cycle():
         print(f"[{now_utc.isoformat()}] CB_INSUFFICIENT_DATA: {len(df)} bars")
         return
 
-    latest_bar = df["timestamp_utc"].iloc[-1]
-    stale_minutes = (expected_last_bar - latest_bar).total_seconds() / 60.0
-    if abs(stale_minutes) > 5.0 and not force_chart:
-        status = f"CB_STALE_CANDLE (latest={latest_bar}, expected={expected_last_bar})"
-        print(f"[{now_utc.isoformat()}] {status}")
-        send_telegram(f"⚠️ <b>CIRCUIT BREAKER • STALE CANDLE</b>\n<code>{html.escape(status)}</code>")
-        append_csv(
-            HEARTBEAT_LOG,
-            ["timestamp_utc", "bar_utc", "close", "regime_pct", "vol_ratio", "spread_bps", "equity", "drawdown_pct", "pos_side", "status"],
-            [now_utc.strftime("%Y-%m-%d %H:%M:%S"), latest_bar.strftime("%Y-%m-%d %H:%M:%S"), df["close"].iloc[-1], "", "", round(spread_bps, 3), state["equity"], state["drawdown_pct"], state["position"]["side"] if state["position"] else 0, status],
-        )
-        return
-
-    bar_str = latest_bar.strftime("%Y-%m-%d %H:%M:%S")
-    bar_wib = (latest_bar + timedelta(hours=7)).strftime("%d %b %Y, %H:%M WIB")
     df = compute_indicators(df)
-    last = df.iloc[-1]
-    prev = df.iloc[-2]
 
-    if state["last_processed_bar"] == bar_str and not force_chart:
-        bal = INITIAL_CAPITAL_USD * state["equity"]
-        print(f"[{now_utc.strftime('%Y-%m-%d %H:%M:%S')}] Bar {bar_str} already processed. Balance=${bal:.2f}, DD={state['drawdown_pct']:.2f}%")
-        return
+    # Catch-up: process all closed bars strictly after last_processed_bar
+    last_proc = state.get("last_processed_bar", "")
+    if last_proc:
+        last_proc_ts = pd.Timestamp(last_proc, tz="UTC")
+        new_indices = df.index[df["timestamp_utc"] > last_proc_ts].tolist()
+    else:
+        new_indices = [len(df) - 1]
 
     status = "OK"
-    trade_caption = None
+    trade_events = []
 
-    if state["last_processed_bar"] != bar_str:
+    for idx in new_indices:
+        if idx < 1:
+            continue
+        last = df.iloc[idx]
+        prev = df.iloc[idx - 1]
+        bar_dt = last["timestamp_utc"]
+        bar_str = bar_dt.strftime("%Y-%m-%d %H:%M:%S")
+        bar_wib = (bar_dt + timedelta(hours=7)).strftime("%d %b %Y, %H:%M WIB")
+        is_latest_bar = (idx == len(df) - 1)
+        status = "OK"
+
+        # 1. Manage existing open position
         pos = state.get("position")
         if pos is not None:
             pos["bars_held"] += 1
@@ -384,7 +380,12 @@ def run_cycle():
 
             if exit_reason is not None:
                 sig_px = float(last["close"])
-                fill_px = bid if side == 1 else ask
+                if is_latest_bar:
+                    fill_px = bid if side == 1 else ask
+                    cur_spread = spread_bps
+                else:
+                    fill_px = sig_px
+                    cur_spread = 0.0
                 slip_bps = ((sig_px - fill_px) / sig_px * 10000.0) if side == 1 else ((fill_px - sig_px) / sig_px * 10000.0)
                 gross_r = (fill_px - pos["entry_fill_px"]) / pos["entry_fill_px"] if side == 1 else (pos["entry_fill_px"] - fill_px) / pos["entry_fill_px"]
                 net_unw = gross_r - (2.0 * FEE_BPS_PER_SIDE) / 10000.0
@@ -405,11 +406,11 @@ def run_cycle():
                 append_csv(
                     TRADES_LOG,
                     ["timestamp_utc", "action", "side", "reason", "weight", "signal_px", "fill_px", "spread_bps", "slippage_bps", "net_ret_pct", "pnl_usd", "balance_usd", "equity"],
-                    [bar_str, "EXIT", side, exit_reason, round(pos["weight"], 4), sig_px, fill_px, round(spread_bps, 3), round(slip_bps, 3), round(net_w * 100.0, 4), round(pnl_usd, 4), round(new_bal, 4), round(state["equity"], 6)],
+                    [bar_str, "EXIT", side, exit_reason, round(pos["weight"], 4), sig_px, fill_px, round(cur_spread, 3), round(slip_bps, 3), round(net_w * 100.0, 4), round(pnl_usd, 4), round(new_bal, 4), round(state["equity"], 6)],
                 )
                 side_lbl = "LONG" if side == 1 else "SHORT"
                 pnl_icon = "💰" if pnl_usd >= 0 else "🔻"
-                trade_caption = (
+                cap = (
                     f"🏁 <b>SINYAL EXIT • {SYMBOL} H1</b>\n"
                     f"📌 <b>Tutup:</b> <b>{side_lbl}</b> (<code>{exit_reason}</code>)\n"
                     f"🕒 <code>{bar_wib}</code> • <i>Hold {pos['bars_held']} jam</i>\n\n"
@@ -419,14 +420,15 @@ def run_cycle():
                     f"💼 <b>Saldo Sekarang:</b> <code>${new_bal:,.2f}</code> <i>(Awal $100)</i>\n"
                     f"📉 <b>Drawdown:</b> <code>{state['drawdown_pct']:.2f}%</code>"
                 )
-                print(f"[{bar_str}] EXIT {side_lbl} ({exit_reason}) | PnL={pnl_usd:+.2f} USD | Bal=${new_bal:.2f}")
+                trade_events.append((idx, cap, status))
                 state["position"] = None
                 status = f"EXITED_{exit_reason}"
 
+        # 2. Check new Entry if flat and not halted
         if state["position"] is None:
             if state["halted"]:
                 status = state["halt_reason"]
-            elif spread_bps > MAX_SPREAD_BPS:
+            elif is_latest_bar and spread_bps > MAX_SPREAD_BPS:
                 status = f"CB_SPREAD_SPIKE ({spread_bps:.2f} bps > {MAX_SPREAD_BPS} bps)"
                 send_telegram(f"⚠️ <b>CIRCUIT BREAKER • SPREAD SPIKE</b>\n🕒 <code>{bar_wib}</code>\n<code>{html.escape(status)}</code>")
             else:
@@ -448,7 +450,12 @@ def run_cycle():
                         bal_now = INITIAL_CAPITAL_USD * state["equity"]
                         pos_usd = bal_now * w
                         sig_px = float(last["close"])
-                        fill_px = ask if new_side == 1 else bid
+                        if is_latest_bar:
+                            fill_px = ask if new_side == 1 else bid
+                            cur_spread = spread_bps
+                        else:
+                            fill_px = sig_px
+                            cur_spread = 0.0
                         slip_bps = ((fill_px - sig_px) / sig_px * 10000.0) if new_side == 1 else ((sig_px - fill_px) / sig_px * 10000.0)
                         init_stop = fill_px - 2.0 * atr_val if new_side == 1 else fill_px + 2.0 * atr_val
 
@@ -463,11 +470,11 @@ def run_cycle():
                         append_csv(
                             TRADES_LOG,
                             ["timestamp_utc", "action", "side", "reason", "weight", "signal_px", "fill_px", "spread_bps", "slippage_bps", "net_ret_pct", "pnl_usd", "balance_usd", "equity"],
-                            [bar_str, "ENTRY", new_side, "REGIME_BREAKOUT_DC24", round(w, 4), sig_px, fill_px, round(spread_bps, 3), round(slip_bps, 3), 0.0, 0.0, round(bal_now, 4), round(state["equity"], 6)],
+                            [bar_str, "ENTRY", new_side, "REGIME_BREAKOUT_DC24", round(w, 4), sig_px, fill_px, round(cur_spread, 3), round(slip_bps, 3), 0.0, 0.0, round(bal_now, 4), round(state["equity"], 6)],
                         )
                         side_lbl = "LONG" if new_side == 1 else "SHORT"
                         side_icon = "🟢" if new_side == 1 else "🔴"
-                        trade_caption = (
+                        cap = (
                             f"🚀 <b>SINYAL ENTRY • {SYMBOL} H1</b>\n"
                             f"{side_icon} <b>Arah:</b> <b>{side_lbl}</b>  |  <b>Alokasi:</b> <code>{w*100:.1f}%</code> (<code>${pos_usd:,.2f}</code>)\n"
                             f"🕒 <code>{bar_wib}</code>\n\n"
@@ -477,7 +484,7 @@ def run_cycle():
                             f"📊 <b>Regime:</b> <code>{reg:.3f}</code>  |  <b>Volume:</b> <code>{v_rat:.2f}x</code>\n"
                             f"💼 <b>Modal Aktif:</b> <code>${bal_now:,.2f}</code>"
                         )
-                        print(f"[{bar_str}] ENTRY {side_lbl} size=${pos_usd:.2f} | Fill=${fill_px:.2f}")
+                        trade_events.append((idx, cap, f"ENTERED_SIDE_{new_side}"))
                         status = f"ENTERED_SIDE_{new_side}"
 
         state["last_processed_bar"] = bar_str
@@ -500,42 +507,61 @@ def run_cycle():
             ],
         )
 
+    latest_row = df.iloc[-1]
+    latest_bar_dt = latest_row["timestamp_utc"]
+    latest_bar_str = latest_bar_dt.strftime("%Y-%m-%d %H:%M:%S")
+    latest_bar_wib = (latest_bar_dt + timedelta(hours=7)).strftime("%d %b %Y, %H:%M WIB")
     bal_now = INITIAL_CAPITAL_USD * state["equity"]
+
     print(
-        f"[{bar_str}] Heartbeat | Close=${last['close']:,.2f} | Reg={last['atr_regime_pct']:.3f} | "
-        f"VolRat={last['vol_ratio']:.2f} | Spread={spread_bps:.3f}bps | Bal=${bal_now:,.2f} | "
+        f"[{now_wib_str}] Bar={latest_bar_str} | LiveMid=${mid:,.2f} | Reg={latest_row['atr_regime_pct']:.3f} | "
+        f"VolRat={latest_row['vol_ratio']:.2f} | Spread={spread_bps:.3f}bps | Bal=${bal_now:,.2f} | "
         f"DD={state['drawdown_pct']:.2f}% | Pos={state['position']['side'] if state['position'] else 0} | Status={status}"
     )
 
-    if trade_caption is not None:
-        chart_path = generate_h1_chart(df, state, status)
-        send_telegram_photo(chart_path, trade_caption)
+    if trade_events:
+        for ev_idx, ev_cap, ev_status in trade_events:
+            chart_path = generate_h1_chart(df.iloc[: ev_idx + 1], state, ev_status)
+            send_telegram_photo(chart_path, ev_cap)
         if state["halted"]:
             send_telegram(f"🚨 <b>CIRCUIT BREAKER • BOT HALTED</b>\n<code>{html.escape(state['halt_reason'])}</code>")
-    elif force_chart or notify_every_hour or latest_bar.hour == 0:
+    elif force_chart or latest_bar_dt.hour == 0 and len(new_indices) > 0:
         chart_path = generate_h1_chart(df, state, status)
         pos_obj = state.get("position")
         pos_text = "FLAT (Menunggu Sinyal)" if not pos_obj else ("LONG" if pos_obj["side"] == 1 else "SHORT")
-        reg_ok = "✅" if last["atr_regime_pct"] < REGIME_MAX else "⏳"
-        vol_ok = "✅" if last["vol_ratio"] > VOL_RATIO_MIN else "⏳"
+        reg_ok = "✅" if latest_row["atr_regime_pct"] < REGIME_MAX else "⏳"
+        vol_ok = "✅" if latest_row["vol_ratio"] > VOL_RATIO_MIN else "⏳"
 
         hb_caption = (
             f"📊 <b>{SYMBOL} • H1 SNAPSHOT</b>\n"
-            f"🕒 <code>{bar_wib}</code>\n\n"
-            f"💵 <b>Harga Close:</b> <code>${last['close']:,.2f}</code>\n"
-            f"{reg_ok} <b>Regime ATR:</b> <code>{last['atr_regime_pct']:.3f}</code> <i>(syarat &lt; 0.70)</i>\n"
-            f"{vol_ok} <b>Volume Spike:</b> <code>{last['vol_ratio']:.2f}x</code> <i>(syarat &gt; 1.50x)</i>\n\n"
+            f"🕒 <code>{latest_bar_wib}</code>\n\n"
+            f"💵 <b>Harga Live:</b> <code>${mid:,.2f}</code> <i>(Close Bar: ${latest_row['close']:,.2f})</i>\n"
+            f"{reg_ok} <b>Regime ATR:</b> <code>{latest_row['atr_regime_pct']:.3f}</code> <i>(syarat &lt; 0.70)</i>\n"
+            f"{vol_ok} <b>Volume Spike:</b> <code>{latest_row['vol_ratio']:.2f}x</code> <i>(syarat &gt; 1.50x)</i>\n\n"
             f"💼 <b>Saldo Simulasi:</b> <code>${bal_now:,.2f}</code> <i>(Modal Awal $100)</i>\n"
             f"📉 <b>Drawdown:</b> <code>{state['drawdown_pct']:.2f}%</code>\n"
             f"📌 <b>Posisi:</b> <code>{pos_text}</code>"
         )
         send_telegram_photo(chart_path, hb_caption)
+    elif notify_every_hour:
+        pos_obj = state.get("position")
+        pos_text = "FLAT" if not pos_obj else ("LONG" if pos_obj["side"] == 1 else "SHORT")
+        reg_ok = "✅" if latest_row["atr_regime_pct"] < REGIME_MAX else "⏳"
+        vol_ok = "✅" if latest_row["vol_ratio"] > VOL_RATIO_MIN else "⏳"
+        send_telegram(
+            f"🟢 <b>BOT LIVE PULSE • {SYMBOL}</b>\n"
+            f"🕒 <code>{now_wib_str}</code>\n"
+            f"💵 <b>Live:</b> <code>${mid:,.2f}</code> | <b>Spread:</b> <code>{spread_bps:.2f} bps</code>\n"
+            f"{reg_ok} <b>Regime:</b> <code>{latest_row['atr_regime_pct']:.3f}</code> | {vol_ok} <b>Vol:</b> <code>{latest_row['vol_ratio']:.2f}x</code>\n"
+            f"💼 <b>Saldo:</b> <code>${bal_now:,.2f}</code> | <b>Posisi:</b> <code>{pos_text}</code>"
+        )
 
 
 def main():
     parser = argparse.ArgumentParser(description="Shadow Paper Trader + Circuit Breaker (BTCUSDT 1H Regime Breakout)")
     parser.add_argument("--once", action="store_true", help="Run a single evaluation cycle and exit.")
     parser.add_argument("--chart-only", action="store_true", help="Generate H1 chart locally without sending Telegram.")
+    parser.add_argument("--interval-sec", type=int, default=0, help="Run every N seconds (e.g. 60 for 1-minute live test).")
     args = parser.parse_args()
 
     if args.chart_only:
@@ -547,6 +573,13 @@ def main():
 
     if args.once:
         run_cycle()
+        return
+
+    if args.interval_sec > 0:
+        print(f"Starting Shadow Paper Trader (Test Loop every {args.interval_sec}s). Press Ctrl+C to stop.")
+        while True:
+            run_cycle()
+            time.sleep(max(10, args.interval_sec))
         return
 
     print("Starting Shadow Paper Trader (24/7 Hourly Loop). Press Ctrl+C to stop.")

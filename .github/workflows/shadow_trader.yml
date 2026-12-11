@@ -2,13 +2,13 @@ name: Shadow Paper Trader (BTCUSDT 1H)
 
 on:
   schedule:
-    - cron: "2 * * * *" # Runs every hour at :02 UTC right after 1h candle close
+    - cron: "*/5 * * * *" # Fastest native GitHub schedule (5m) for testing
   workflow_dispatch:
     inputs:
       send_chart:
         description: "Send H1 candlestick chart & $100 simulation to Telegram now"
         required: false
-        default: "true"
+        default: "false"
         type: string
 
 permissions:
@@ -34,7 +34,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          NOTIFY_EVERY_HOUR: "false"
+          NOTIFY_EVERY_HOUR: "true"
           FORCE_SEND_CHART: ${{ github.event.inputs.send_chart || 'false' }}
         run: python shadow_paper_trader.py --once
 
@@ -42,9 +42,14 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add shadow_bot_state.json shadow_trades_log.csv shadow_heartbeat_log.csv || true
+          for f in shadow_bot_state.json shadow_trades_log.csv shadow_heartbeat_log.csv; do
+            if [ -f "$f" ]; then
+              git add "$f"
+            fi
+          done
           if ! git diff --cached --quiet; then
             git commit -m "chore: update shadow paper trade state [skip ci]"
+            git pull --rebase || true
             git push
           else
             echo "No state changes to commit."
