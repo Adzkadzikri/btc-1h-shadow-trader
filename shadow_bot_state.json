@@ -1,18 +1,11 @@
 {
-  "equity": 0.9873523232905086,
+  "equity": 0.9718998988651576,
   "peak_equity": 1.0,
-  "drawdown_pct": -1.2647676709491407,
+  "drawdown_pct": -2.8100101134842403,
   "halted": false,
   "halt_reason": "",
-  "last_processed_bar": "2026-12-13 09:00:00",
-  "position": {
-    "side": 1,
-    "entry_bar": "2026-12-13 05:00:00",
-    "entry_fill_px": 48445.31,
-    "weight": 0.9785387345801586,
-    "init_stop": 47826.56584240692,
-    "bars_held": 4
-  },
+  "last_processed_bar": "2026-12-13 10:00:00",
+  "position": null,
   "initial_capital_usd": 100.0,
-  "balance_usd": 98.7352
+  "balance_usd": 97.19
 }
