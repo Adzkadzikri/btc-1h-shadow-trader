@@ -4,14 +4,14 @@
   "drawdown_pct": -1.545333547795924,
   "halted": false,
   "halt_reason": "",
-  "last_processed_bar": "2026-12-20 11:00:00",
+  "last_processed_bar": "2026-12-20 12:00:00",
   "position": {
     "side": -1,
     "entry_bar": "2026-12-20 03:00:00",
     "entry_fill_px": 46476.03,
     "weight": 0.838201432802823,
     "init_stop": 47169.52797942512,
-    "bars_held": 8
+    "bars_held": 9
   },
   "initial_capital_usd": 100.0,
   "balance_usd": 98.4547
